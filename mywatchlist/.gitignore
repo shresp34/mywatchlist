@@ -1,0 +1,18 @@
+# dependencies
+node_modules
+
+# environment variables
+.env.local
+
+# build output
+.next
+out
+
+# misc
+.DS_Store
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+*.msi
+temp_gh.msi
