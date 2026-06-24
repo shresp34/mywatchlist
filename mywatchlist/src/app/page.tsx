@@ -4,7 +4,8 @@ import { createPortal } from "react-dom";
 import { useState, useEffect, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/context/AuthContext";
-import { WatchlistItem } from "@/types";
+import { RecommendationMovie, WatchlistItem } from "@/types";
+
 import Link from "next/link";
 
 // TMDB API Configuration
@@ -117,7 +118,38 @@ interface MovieDetails {
   year?: number;
 }
 
+async function fetchSimilarMovies(movieTitle: string): Promise<RecommendationMovie[]> {
+  // 1) Search TMDB for the movie title
+  const searchResponse = await fetch(
+    `${TMDB_BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(movieTitle)}&include_adult=false`
+  );
+  const searchData = await searchResponse.json();
+
+  // 2) Take the first result
+  const firstResult = searchData?.results?.[0];
+  if (!firstResult?.id) return [];
+
+  const tmdbId = firstResult.id;
+
+  // 3) Fetch /movie/{id}/similar
+  const similarResponse = await fetch(
+    `${TMDB_BASE_URL}/movie/${tmdbId}/similar?api_key=${TMDB_API_KEY}`
+  );
+  const similarData = await similarResponse.json();
+
+  // 4) Map results into RecommendationMovie objects
+  return (similarData?.results ?? []).map((m: any) => ({
+    id: m.id,
+    title: m.title,
+    poster_path: m.poster_path ?? null,
+    release_date: m.release_date ?? undefined,
+    vote_average: m.vote_average ?? undefined,
+    overview: m.overview ?? undefined,
+  }));
+}
+
 export default function Home() {
+
   const { user, loading: authLoading, signOut } = useAuth();
   const [items, setItems] = useState<WatchlistItem[]>([]);
   const [newItem, setNewItem] = useState("");
@@ -129,6 +161,11 @@ export default function Home() {
   const [noteText, setNoteText] = useState("");
   const [userRating, setUserRating] = useState<number | null>(null);
   const [ratingItemId, setRatingItemId] = useState<number | null>(null);
+
+  // Personalized recommendations state
+  const [recommendations, setRecommendations] = useState<RecommendationMovie[]>([]);
+  const [recommendationsLoading, setRecommendationsLoading] = useState(false);
+  const [recommendationsError, setRecommendationsError] = useState("");
   
   // Search functionality
   const [searchResults, setSearchResults] = useState<TMDBSearchResult[]>([]);
@@ -142,8 +179,12 @@ export default function Home() {
   
   // Modal state
   const [selectedMovie, setSelectedMovie] = useState<MovieDetails | null>(null);
-  
+
+  // Derived list for high-rated movies based on existing watchlist rating system
+  const highlyRatedMovies = items.filter((movie) => (movie.user_rating ?? 0) >= 8);
+
   const searchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
 
   // Load search history from localStorage
   useEffect(() => {
