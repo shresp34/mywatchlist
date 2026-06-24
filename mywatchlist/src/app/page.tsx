@@ -794,11 +794,11 @@ export default function Home() {
                     </p>
                   )}
                   
-                  {/* User Rating Stars - Only show for watched items */}
-                  {item.watched && (
-                    <div className="mt-2">
+                  {/* User Rating Stars - Show for all watchlist items */}
+                  <div className="mt-2">
                       {ratingItemId === item.id ? (
-                        <div className="flex items-center gap-1 flex-wrap">
+                        <div className="flex items-center gap-1 flex-wrap"> 
+
                           {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((star) => (
                             <button
                               key={star}
@@ -821,7 +821,6 @@ export default function Home() {
                         </button>
                       )}
                     </div>
-                  )}
                   
                   {/* Delete Button */}
                   <button
