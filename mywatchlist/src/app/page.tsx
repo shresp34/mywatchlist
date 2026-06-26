@@ -150,6 +150,8 @@ async function fetchSimilarMovies(movieTitle: string): Promise<RecommendationMov
 
 export default function Home() {
 
+
+
   const { user, loading: authLoading, signOut } = useAuth();
   const [items, setItems] = useState<WatchlistItem[]>([]);
   const [newItem, setNewItem] = useState("");
@@ -183,7 +185,55 @@ export default function Home() {
   // Derived list for high-rated movies based on existing watchlist rating system
   const highlyRatedMovies = items.filter((movie) => (movie.user_rating ?? 0) >= 8);
 
+  async function loadRecommendations() {
+    try {
+      if (!highlyRatedMovies || highlyRatedMovies.length === 0) {
+        setRecommendations([]);
+        return;
+      }
+
+      setRecommendationsLoading(true);
+      setRecommendationsError("");
+
+      const watchlistTitles = new Set(items.map((i) => i.title));
+
+      // Fetch similar movies for each highly rated movie title
+      const recommendationArrays = await Promise.all(
+        highlyRatedMovies.map((movie) => fetchSimilarMovies(movie.title))
+      );
+
+      const combined = recommendationArrays.flat();
+
+      // Remove duplicates by TMDB movie id
+      const uniqueById = new Map<number, RecommendationMovie>();
+      for (const rec of combined) {
+        if (!uniqueById.has(rec.id)) {
+          uniqueById.set(rec.id, rec);
+        }
+      }
+
+      // Exclude movies already in watchlist by comparing title
+      const filtered = Array.from(uniqueById.values()).filter(
+        (rec) => !watchlistTitles.has(rec.title)
+      );
+
+      // Limit to 20 max
+      setRecommendations(filtered.slice(0, 20));
+    } catch (error: any) {
+      setRecommendations([]);
+      setRecommendationsError(error?.message ?? "Failed to load recommendations");
+    } finally {
+      setRecommendationsLoading(false);
+    }
+  }
+
   const searchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Trigger recommendation loading based on current user's watchlist and ratings
+  useEffect(() => {
+    if (!user) return;
+    loadRecommendations();
+  }, [items, user]);
 
 
   // Load search history from localStorage
@@ -312,6 +362,7 @@ export default function Home() {
 
   // Add movie from recommended list
   async function addRecommendedMovie(movie: typeof recommendedMovies[0]) {
+
     if (!user) {
       setSuccessMessage("Please login to add movies! 🔐");
       setTimeout(() => setSuccessMessage(""), 3000);
@@ -431,23 +482,35 @@ export default function Home() {
     }
   }
 
-  async function saveUserRating(id: number, rating: number) {
-    try {
-      const { error } = await supabase
-        .from("watchlist")
-        .update({ user_rating: rating })
-        .eq("id", id);
+ async function saveUserRating(id: number, rating: number) {
+  try {
+    
+    console.log("Saving rating:", { id, rating });
 
-      if (error) {
-        console.error("Error saving rating:", error);
-      } else {
-        setRatingItemId(null);
-        fetchItems();
-      }
-    } catch (error) {
-      console.error("Error:", error);
+    const { data, error } = await supabase
+      .from("watchlist")
+      .update({ user_rating: rating })
+      .eq("id", id)
+      .select();
+
+    
+    console.log("Update result:", data);
+    console.log("Update error:", error);
+
+    if (error) {
+      console.error("Supabase update error:");
+      console.log("message:", error.message);
+      console.log("details:", error.details);
+      console.log("hint:", error.hint);
+      console.log("code:", error.code);
+    } else {
+      setRatingItemId(null);
+      fetchItems();
     }
+  } catch (error) {
+    console.error("Error:", error);
   }
+}
 
   // Show loading while checking auth
   if (authLoading) {
@@ -715,7 +778,96 @@ export default function Home() {
           </div>
         </div>
 
+        {/* ✨ Recommended For You */}
+        <div className="mb-8">
+          <h2 className="text-2xl font-bold text-white mb-4 flex items-center gap-2">
+            ✨ Recommended For You
+          </h2>
+          <p className="text-gray-400 text-sm mb-4">
+            Movies picked based on movies you&apos;ve rated highly.
+          </p>
+
+          {recommendationsLoading && (
+            <p className="text-center text-gray-400 animate-pulse" style={{ fontSize: "18px" }}>
+              Loading recommendations...
+            </p>
+          )} 
+
+          {recommendationsError && !recommendationsLoading && (
+            <p className="text-center text-rose-400 mb-4" style={{ fontSize: "18px" }}>
+              Error loading recommendations
+            </p>
+          )}
+
+          {!recommendationsLoading && !recommendationsError && highlyRatedMovies.length === 0 && (
+            <div className="text-center py-6 glass rounded-xl">
+              <p className="text-gray-300" style={{ fontSize: "18px" }}>
+                Rate some movies 8/10 or higher to unlock personalized recommendations.
+              </p>
+            </div>
+          )}
+
+          {!recommendationsLoading && !recommendationsError && highlyRatedMovies.length > 0 && recommendations.length === 0 && (
+            <div className="text-center py-6 glass rounded-xl">
+              <p className="text-gray-300" style={{ fontSize: "18px" }}>
+                No personalized recommendations available yet.
+              </p>
+            </div>
+          )}
+
+          {!recommendationsLoading && !recommendationsError && recommendations.length > 0 && (
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+              {recommendations.map((movie, index) => {
+                const posterSrc = movie.poster_path ? TMDB_IMAGE_BASE + movie.poster_path : "";
+                const releaseYear = movie.release_date ? movie.release_date.split("-")[0] : "N/A";
+
+                return (
+                  <div
+                    key={movie.id}
+                    className="glass rounded-xl overflow-hidden hover:scale-105 transition-transform cursor-pointer animate-fade-in-up"
+                    style={{ animationDelay: `${index * 0.1}s` }}
+                  >
+                    <div className="relative">
+                      <img
+                        src={posterSrc}
+                        alt={movie.title}
+                        className="w-full h-48 object-cover"
+                      />
+                      {typeof movie.vote_average === "number" && (
+                        <div className="absolute top-2 right-2 bg-yellow-500 text-black text-xs font-bold px-2 py-1 rounded-full">
+                          ⭐ {Math.round(movie.vote_average * 10) / 10}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="p-3">
+                      <h3 className="text-white font-semibold text-sm truncate">{movie.title}</h3>
+                      <p className="text-gray-400 text-xs">{releaseYear}</p>
+                      <p className="text-gray-400 text-xs mt-2 line-clamp-2">
+                        {movie.overview || "No description available."}
+                      </p>
+
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          addRecommendedMovie(movie as any);
+                        }}
+                        disabled={addingMovie}
+
+                        className="w-full mt-2 py-1.5 bg-rose-500/80 hover:bg-rose-500 disabled:bg-rose-500/50 text-white text-xs font-medium rounded-lg transition-all"
+                      >
+                        {addingMovie ? "Adding..." : "+ Add to Watchlist"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
         {loading && (
+
           <p className="text-center text-gray-400 animate-pulse" style={{ fontSize: '18px' }}>
             Loading your watchlist...
           </p>
