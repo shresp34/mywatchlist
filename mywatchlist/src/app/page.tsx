@@ -1,14 +1,14 @@
 "use client";
 
 import { createPortal } from "react-dom";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/context/AuthContext";
 import { RecommendationMovie, WatchlistItem } from "@/types";
 
 import Link from "next/link";
 
-// TMDB API Configuration
+// TMDB API Configuration 
 const TMDB_API_KEY = "2dca580c2a14b55200e784d157207b4d";
 const TMDB_BASE_URL = "https://api.themoviedb.org/3";
 const TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w200";
@@ -118,35 +118,292 @@ interface MovieDetails {
   year?: number;
 }
 
-async function fetchSimilarMovies(movieTitle: string): Promise<RecommendationMovie[]> {
-  // 1) Search TMDB for the movie title
+// --- Personalized Recommendation Helpers ---
+// Scoring model weights:
+// Shared genre: +4 per matching genre
+// Same release decade: +2
+// Shared top actors: +3 per matching actor
+// Same director: +4
+// Shared keywords/concepts: +3 per matching keyword
+// TMDB rating ≥ 7: +1
+// TMDB rating ≥ 8: +2
+async function tmdbSearchMovieIdByTitle(movieTitle: string): Promise<number | null> {
   const searchResponse = await fetch(
     `${TMDB_BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(movieTitle)}&include_adult=false`
   );
   const searchData = await searchResponse.json();
-
-  // 2) Take the first result
   const firstResult = searchData?.results?.[0];
-  if (!firstResult?.id) return [];
+  return typeof firstResult?.id === "number" ? firstResult.id : null;
+}
 
-  const tmdbId = firstResult.id;
+async function tmdbFetchMovieDetails(tmdbId: number) {
+  // Fetch only what we might need later; these are cached per-id by the caller.
+  const [movieRes, creditsRes, keywordsRes] = await Promise.all([
+    fetch(`${TMDB_BASE_URL}/movie/${tmdbId}?api_key=${TMDB_API_KEY}`),
+    fetch(`${TMDB_BASE_URL}/movie/${tmdbId}/credits?api_key=${TMDB_API_KEY}`),
+    fetch(`${TMDB_BASE_URL}/movie/${tmdbId}/keywords?api_key=${TMDB_API_KEY}`),
+  ]);
 
-  // 3) Fetch /movie/{id}/similar
-  const similarResponse = await fetch(
-    `${TMDB_BASE_URL}/movie/${tmdbId}/similar?api_key=${TMDB_API_KEY}`
-  );
-  const similarData = await similarResponse.json();
+  const [movieData, creditsData, keywordsData] = await Promise.all([
+    movieRes.json(),
+    creditsRes.json(),
+    keywordsRes.json(),
+  ]);
 
-  // 4) Map results into RecommendationMovie objects
-  return (similarData?.results ?? []).map((m: any) => ({
+  return { movieData, creditsData, keywordsData };
+}
+
+function extractTopActors(creditsData: any, limit = 5): number[] {
+  const cast = Array.isArray(creditsData?.cast) ? creditsData.cast : [];
+  // Prefer popularity order if present; otherwise keep API order.
+  const sorted = [...cast].sort((a: any, b: any) => (b?.popularity ?? 0) - (a?.popularity ?? 0));
+  return sorted.slice(0, limit).map((a: any) => a.id).filter((id: any) => typeof id === "number");
+}
+
+function extractDirector(creditsData: any): number | null {
+  const crew = Array.isArray(creditsData?.crew) ? creditsData.crew : [];
+  const director = crew.find((c: any) => c?.job === "Director");
+  return typeof director?.id === "number" ? director.id : null;
+}
+
+function extractKeywordIds(keywordsData: any): number[] {
+  const keywords = Array.isArray(keywordsData?.keywords) ? keywordsData.keywords : [];
+  // Cap to keep scoring meaningful and fast.
+  return keywords.slice(0, 20).map((k: any) => k.id).filter((id: any) => typeof id === "number");
+}
+
+function getReleaseDecade(releaseDate?: string): number | null {
+  if (!releaseDate || typeof releaseDate !== "string") return null;
+  const year = Number(releaseDate.slice(0, 4));
+  if (!Number.isFinite(year)) return null;
+  return Math.floor(year / 10) * 10;
+}
+
+function extractGenreIds(movieData: any): number[] {
+  const genres = Array.isArray(movieData?.genres) ? movieData.genres : [];
+  return genres.map((g: any) => g.id).filter((id: any) => typeof id === "number");
+}
+
+type MovieComputedFeatures = {
+  tmdbId: number;
+  genreIds: number[];
+  decade: number | null;
+  topActorIds: number[];
+  directorId: number | null;
+  keywordIds: number[];
+  voteAverage?: number;
+  releaseDate?: string;
+};
+
+function computeFeaturesFromFetched(tmdbId: number, movieData: any, creditsData: any, keywordsData: any): MovieComputedFeatures {
+  return {
+    tmdbId,
+    genreIds: extractGenreIds(movieData),
+    decade: getReleaseDecade(movieData?.release_date),
+    topActorIds: extractTopActors(creditsData, 5),
+    directorId: extractDirector(creditsData),
+    keywordIds: extractKeywordIds(keywordsData),
+    voteAverage: typeof movieData?.vote_average === "number" ? movieData.vote_average : undefined,
+    releaseDate: movieData?.release_date,
+  };
+}
+
+function scoreCandidate(source: MovieComputedFeatures, candidate: MovieComputedFeatures): number {
+  let score = 0;
+
+  const sourceGenres = new Set(source.genreIds);
+  const candidateGenres = new Set(candidate.genreIds);
+  // Use Array.from(...) to avoid TS downlevel iteration issues for Set.
+  for (const g of Array.from(candidateGenres)) {
+    if (sourceGenres.has(g)) score += 4; // +4 per matching genre
+  }
+
+
+  if (source.decade !== null && candidate.decade !== null && source.decade === candidate.decade) {
+    score += 2; // +2 same release decade
+  }
+
+  const sourceActors = new Set(source.topActorIds);
+  for (const actorId of candidate.topActorIds) {
+    if (sourceActors.has(actorId)) score += 3; // +3 per matching top actor
+  }
+
+  if (source.directorId !== null && candidate.directorId !== null && source.directorId === candidate.directorId) {
+    score += 4; // +4 same director
+  }
+
+  const sourceKeywords = new Set(source.keywordIds);
+  for (const kwId of candidate.keywordIds) {
+    if (sourceKeywords.has(kwId)) score += 3; // +3 per matching keyword/concept
+  }
+
+  const rating = candidate.voteAverage;
+  if (typeof rating === "number") {
+    if (rating >= 8) score += 2;
+    else if (rating >= 7) score += 1;
+  }
+
+  return score;
+}
+
+async function tmdbFetchRecommendationAndSimilar(tmdbId: number) {
+  const [recRes, simRes] = await Promise.all([
+    fetch(`${TMDB_BASE_URL}/movie/${tmdbId}/recommendations?api_key=${TMDB_API_KEY}`),
+    fetch(`${TMDB_BASE_URL}/movie/${tmdbId}/similar?api_key=${TMDB_API_KEY}`),
+  ]);
+
+  const [recData, simData] = await Promise.all([recRes.json(), simRes.json()]);
+
+  const recs = Array.isArray(recData?.results) ? recData.results : [];
+  const sims = Array.isArray(simData?.results) ? simData.results : [];
+
+  return {
+    // Only first 10 from each endpoint as requested.
+    recommendations: recs.slice(0, 10),
+    similar: sims.slice(0, 10),
+  };
+}
+
+function mapCandidateListToRecommendationMovies(list: any[]): RecommendationMovie[] {
+  return list.map((m: any) => ({
     id: m.id,
     title: m.title,
     poster_path: m.poster_path ?? null,
     release_date: m.release_date ?? undefined,
-    vote_average: m.vote_average ?? undefined,
+    vote_average: typeof m.vote_average === "number" ? m.vote_average : undefined,
     overview: m.overview ?? undefined,
   }));
 }
+
+async function buildPersonalizedRecommendations(params: {
+  highlyRatedItems: WatchlistItem[];
+  watchlistTitles: Set<string>;
+}): Promise<RecommendationMovie[]> {
+  const { highlyRatedItems, watchlistTitles } = params;
+
+  // 1) Only process the top 3 highest-rated movies (API usage reduction).
+  const top3Sources = [...highlyRatedItems]
+    .filter((m) => typeof m.user_rating === "number" && m.user_rating >= 8)
+    .sort((a, b) => (b.user_rating ?? 0) - (a.user_rating ?? 0))
+    .slice(0, 3);
+
+  if (top3Sources.length === 0) return [];
+
+  // Cache by TMDB id to avoid duplicate fetches.
+  const fetchedFeaturesById = new Map<number, MovieComputedFeatures>();
+  const tmdbIdByTitle = new Map<string, number>();
+
+  async function getSourceTmdbId(sourceTitle: string): Promise<number | null> {
+    if (tmdbIdByTitle.has(sourceTitle)) return tmdbIdByTitle.get(sourceTitle)!;
+    const tmdbId = await tmdbSearchMovieIdByTitle(sourceTitle);
+    if (tmdbId !== null) tmdbIdByTitle.set(sourceTitle, tmdbId);
+    return tmdbId;
+  }
+
+  async function getFeatures(tmdbId: number): Promise<MovieComputedFeatures> {
+    const cached = fetchedFeaturesById.get(tmdbId);
+    if (cached) return cached;
+
+    const { movieData, creditsData, keywordsData } = await tmdbFetchMovieDetails(tmdbId);
+    const features = computeFeaturesFromFetched(tmdbId, movieData, creditsData, keywordsData);
+    fetchedFeaturesById.set(tmdbId, features);
+    return features;
+  }
+
+  // For each source movie:
+  // - search to TMDB id
+  // - fetch /movie/{id} and credits/keywords (for scoring features)
+  // - fetch /recommendations + /similar lists (top 10 each)
+  const sourceResults = await Promise.all(
+    top3Sources.map(async (source) => {
+      const tmdbId = await getSourceTmdbId(source.title);
+      if (!tmdbId) return null;
+
+      const [features, recAndSim] = await Promise.all([
+        getFeatures(tmdbId),
+        tmdbFetchRecommendationAndSimilar(tmdbId),
+      ]);
+
+      return {
+        sourceFeatures: features,
+        recommendationMovies: [...recAndSim.recommendations, ...recAndSim.similar],
+      };
+    })
+  );
+
+  const validSources = sourceResults.filter(Boolean) as Array<{
+    sourceFeatures: MovieComputedFeatures;
+    recommendationMovies: any[];
+  }>;
+
+  // Candidate aggregation:
+  // - de-dupe by TMDB id
+  // - accumulate score across all sources
+  const aggregated = new Map<number, {
+    candidateMovie: RecommendationMovie;
+    totalScore: number;
+  }>();
+
+  // We fetch candidate details only when required to compute score.
+  // Strategy: gather candidate TMDB ids first, then compute features for those ids lazily.
+  const candidateIds = new Set<number>();
+  const candidateMovieById = new Map<number, RecommendationMovie>();
+
+  for (const src of validSources) {
+    for (const m of src.recommendationMovies) {
+      const candidateId = m?.id;
+      if (typeof candidateId !== "number") continue;
+      if (watchlistTitles.has(m?.title)) continue; // keep existing behavior (title-based watchlist exclusion)
+
+      candidateIds.add(candidateId);
+      if (!candidateMovieById.has(candidateId)) {
+        candidateMovieById.set(
+          candidateId,
+          mapCandidateListToRecommendationMovies([m])[0]
+        );
+      }
+    }
+  }
+
+  // Pre-compute features for candidates (required to compute score precisely).
+  const candidateFeaturesById = new Map<number, MovieComputedFeatures>();
+  await Promise.all(
+    Array.from(candidateIds).map(async (candidateId) => {
+      const features = await getFeatures(candidateId);
+      candidateFeaturesById.set(candidateId, features);
+    })
+  );
+
+  for (const src of validSources) {
+    const sourceFeatures = src.sourceFeatures;
+    for (const m of src.recommendationMovies) {
+      const candidateId = m?.id;
+      if (typeof candidateId !== "number") continue;
+      if (!candidateFeaturesById.has(candidateId)) continue;
+
+      const candidateMovie = candidateMovieById.get(candidateId);
+      if (!candidateMovie) continue;
+
+      const candidateFeatures = candidateFeaturesById.get(candidateId)!;
+      const addScore = scoreCandidate(sourceFeatures, candidateFeatures);
+
+      const existing = aggregated.get(candidateId);
+      if (!existing) {
+        aggregated.set(candidateId, { candidateMovie, totalScore: addScore });
+      } else {
+        aggregated.set(candidateId, { candidateMovie: existing.candidateMovie, totalScore: existing.totalScore + addScore });
+      }
+    }
+  }
+
+  const sorted = Array.from(aggregated.values())
+    .sort((a, b) => b.totalScore - a.totalScore)
+    .slice(0, 20)
+    .map((x) => x.candidateMovie);
+
+  return sorted;
+}
+
 
 export default function Home() {
 
@@ -163,17 +420,17 @@ export default function Home() {
   const [noteText, setNoteText] = useState("");
   const [userRating, setUserRating] = useState<number | null>(null);
   const [ratingItemId, setRatingItemId] = useState<number | null>(null);
-
-  // Personalized recommendations state
-  const [recommendations, setRecommendations] = useState<RecommendationMovie[]>([]);
-  const [recommendationsLoading, setRecommendationsLoading] = useState(false);
-  const [recommendationsError, setRecommendationsError] = useState("");
-  
+  const [tempRating, setTempRating] = useState<number>(5);
+// Personalized recommendations state
+const [recommendations, setRecommendations] = useState<RecommendationMovie[]>([]);
+const [recommendationsLoading, setRecommendationsLoading] = useState(false);
+const [recommendationsError, setRecommendationsError] = useState("");
+const [recommendationsInitialLoaded, setRecommendationsInitialLoaded] = useState(false);
   // Search functionality
   const [searchResults, setSearchResults] = useState<TMDBSearchResult[]>([]);
   const [searching, setSearching] = useState(false);
   const [expandedSearchMovie, setExpandedSearchMovie] = useState<number | null>(null);
-  const [addingMovie, setAddingMovie] = useState(false);
+  const [addingMovieId, setAddingMovieId] = useState<number | null>(null);
   const [searchFocused, setSearchFocused] = useState(false);
   
   // Search History
@@ -183,57 +440,58 @@ export default function Home() {
   const [selectedMovie, setSelectedMovie] = useState<MovieDetails | null>(null);
 
   // Derived list for high-rated movies based on existing watchlist rating system
-  const highlyRatedMovies = items.filter((movie) => (movie.user_rating ?? 0) >= 8);
+ const highlyRatedMovies = useMemo(
+  () => items.filter((movie) => (movie.user_rating ?? 0) >= 8),
+  [items]
+);
 
-  async function loadRecommendations() {
-    try {
-      if (!highlyRatedMovies || highlyRatedMovies.length === 0) {
-        setRecommendations([]);
-        return;
-      }
-
-      setRecommendationsLoading(true);
-      setRecommendationsError("");
-
-      const watchlistTitles = new Set(items.map((i) => i.title));
-
-      // Fetch similar movies for each highly rated movie title
-      const recommendationArrays = await Promise.all(
-        highlyRatedMovies.map((movie) => fetchSimilarMovies(movie.title))
-      );
-
-      const combined = recommendationArrays.flat();
-
-      // Remove duplicates by TMDB movie id
-      const uniqueById = new Map<number, RecommendationMovie>();
-      for (const rec of combined) {
-        if (!uniqueById.has(rec.id)) {
-          uniqueById.set(rec.id, rec);
-        }
-      }
-
-      // Exclude movies already in watchlist by comparing title
-      const filtered = Array.from(uniqueById.values()).filter(
-        (rec) => !watchlistTitles.has(rec.title)
-      );
-
-      // Limit to 20 max
-      setRecommendations(filtered.slice(0, 20));
-    } catch (error: any) {
-      setRecommendations([]);
-      setRecommendationsError(error?.message ?? "Failed to load recommendations");
-    } finally {
+const loadRecommendations = useCallback(async () => {
+  try {
+    if (!highlyRatedMovies || highlyRatedMovies.length === 0) {
+      if (!loading) setRecommendations([]);
       setRecommendationsLoading(false);
+      return;
     }
+
+    setRecommendationsLoading(true);
+    setRecommendationsError("");
+
+    const watchlistTitles = new Set(items.map((i) => i.title));
+
+    const ranked = await buildPersonalizedRecommendations({
+      highlyRatedItems: highlyRatedMovies,
+      watchlistTitles,
+    });
+
+    setRecommendations(ranked);
+  } catch (error: any) {
+    setRecommendationsError(error?.message ?? "Failed to load recommendations");
+  } finally {
+    setRecommendationsLoading(false);
   }
+}, [highlyRatedMovies, items, loading]);
+
+useEffect(() => {
+  if (!user) return;
+  if (loading) return;
+
+  loadRecommendations();
+}, [user, loading, loadRecommendations]);
 
   const searchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-  // Trigger recommendation loading based on current user's watchlist and ratings
+  // Trigger recommendation loading after watchlist items have been fetched.
+  // This prevents recommendations disappearing on refresh due to loadRecommendations running
+  // before Supabase has populated `items` with persisted ratings.
   useEffect(() => {
     if (!user) return;
+    if (loading) return; // wait for fetchItems() to complete
+
+    // When items/rating change (e.g., after refresh or after rating), recompute.
+    // loadRecommendations itself avoids unnecessary API work when no highly-rated items exist.
     loadRecommendations();
-  }, [items, user]);
+  }, [user, loading, highlyRatedMovies, items, loadRecommendations]);
+
 
 
   // Load search history from localStorage
@@ -245,14 +503,15 @@ export default function Home() {
   }, []);
 
   // Save search to history
-  function addToSearchHistory(query: string) {
+  const addToSearchHistory = useCallback((query: string) => {
     const trimmed = query.trim();
     if (!trimmed) return;
     
-    let updated = [trimmed, ...searchHistory.filter(q => q !== trimmed)].slice(0, 8);
+    let updated = [trimmed, ...searchHistory.filter((q) => q !== trimmed)].slice(0, 8);
     setSearchHistory(updated);
     localStorage.setItem("searchHistory", JSON.stringify(updated));
-  }
+  }, [searchHistory]);
+
 
   // Clear search history
   function clearSearchHistory() {
@@ -304,7 +563,8 @@ export default function Home() {
         clearTimeout(searchTimeoutRef.current);
       }
     };
-  }, [newItem]);
+  }, [newItem, addToSearchHistory]);
+
 
   async function fetchItems() {
     try {
@@ -333,7 +593,7 @@ export default function Home() {
       return;
     }
 
-    setAddingMovie(true);
+    // Use per-movie loading state.
     try {
       const { error } = await supabase.from("watchlist").insert({
         title: movie.title,
@@ -356,21 +616,30 @@ export default function Home() {
       setSuccessMessage(`Error: ${error.message}`);
       setTimeout(() => setSuccessMessage(""), 3000);
     } finally {
-      setAddingMovie(false);
+      // reset recommended add button loading state
+      setAddingMovieId(null);
     }
+
   }
+
+
 
   // Add movie from recommended list
   async function addRecommendedMovie(movie: typeof recommendedMovies[0]) {
 
+    // Show loading only for the clicked movie card.
+    setAddingMovieId(movie.id);
+
+
     if (!user) {
+
       setSuccessMessage("Please login to add movies! 🔐");
       setTimeout(() => setSuccessMessage(""), 3000);
       return;
     }
 
-    setAddingMovie(true);
     try {
+
       const { error } = await supabase.from("watchlist").insert({
         title: movie.title,
         user_id: user.id,
@@ -390,8 +659,9 @@ export default function Home() {
       setSuccessMessage(`Error: ${error.message}`);
       setTimeout(() => setSuccessMessage(""), 3000);
     } finally {
-      setAddingMovie(false);
+      setAddingMovieId(null);
     }
+
   }
 
   // Add movie from modal
@@ -402,7 +672,9 @@ export default function Home() {
       return;
     }
 
-    setAddingMovie(true);
+    // Uses existing add button loading state.
+    setAddingMovieId(null);
+    // keep existing behavior and avoid non-existent loading setters
     try {
       const { error } = await supabase.from("watchlist").insert({
         title: movie.title,
@@ -423,8 +695,9 @@ export default function Home() {
       setSuccessMessage(`Error: ${error.message}`);
       setTimeout(() => setSuccessMessage(""), 3000);
     } finally {
-      setAddingMovie(false);
+      setAddingMovieId(null);
     }
+
   }
 
   async function toggleWatched(id: number, currentStatus: boolean) {
@@ -482,36 +755,42 @@ export default function Home() {
     }
   }
 
- async function saveUserRating(id: number, rating: number) {
-  try {
-    
-    console.log("Saving rating:", { id, rating });
+  async function saveUserRating(id: number, rating: number) {
+    try {
+      console.log("Saving rating:", { id, rating });
 
-    const { data, error } = await supabase
-      .from("watchlist")
-      .update({ user_rating: rating })
-      .eq("id", id)
-      .select();
+      const { data, error } = await supabase
+        .from("watchlist")
+        .update({ user_rating: rating })
+        .eq("id", id)
+        .select();
 
-    
-    console.log("Update result:", data);
-    console.log("Update error:", error);
+      console.log("Update result:", data);
+      console.log("Update error:", error);
 
-    if (error) {
-      console.error("Supabase update error:");
-      console.log("message:", error.message);
-      console.log("details:", error.details);
-      console.log("hint:", error.hint);
-      console.log("code:", error.code);
-    } else {
-      setRatingItemId(null);
-      fetchItems();
+      if (error) {
+        console.error("Supabase update error:");
+        console.log("message:", error.message);
+        console.log("details:", (error as any).details);
+        console.log("hint:", (error as any).hint);
+        console.log("code:", (error as any).code);
+        return;
+      }
+// Close rating modal first
+setRatingItemId(null);
+
+// Refresh watchlist items
+await fetchItems();
+
+// Reload recommendations once after rating is persisted
+setTimeout(() => {
+  loadRecommendations();
+}, 300);
+    } catch (error) {
+      console.error("Error:", error);
     }
-  } catch (error) {
-    console.error("Error:", error);
   }
-}
-
+  
   // Show loading while checking auth
   if (authLoading) {
     return (
@@ -685,12 +964,13 @@ export default function Home() {
                 >
                   <div className="flex items-start gap-3">
                     {movie.poster_path ? (
-                      <img 
-                        src={TMDB_IMAGE_BASE + movie.poster_path} 
+                      <img
+                        src={TMDB_IMAGE_BASE + movie.poster_path}
                         alt={movie.title}
                         className="w-12 h-16 object-cover rounded shrink-0"
                       />
                     ) : (
+
                       <div className="w-12 h-16 bg-gray-700 rounded flex items-center justify-center shrink-0">
                         <span>🎬</span>
                       </div>
@@ -703,15 +983,17 @@ export default function Home() {
                       </p>
                       
                       {/* Quick Add Button */}
-                      <button
-                        onClick={(e) => {
+                    <button
+                      onClick={(e) => {
                           e.stopPropagation();
+                          setAddingMovieId(movie.id);
                           addMovieFromSearch(movie);
                         }}
-                        disabled={addingMovie}
+                        disabled={addingMovieId === movie.id}
+
                         className="mt-2 px-3 py-1 bg-rose-500/80 hover:bg-rose-500 disabled:bg-rose-500/50 text-white text-xs font-medium rounded-lg transition-all"
                       >
-                        {addingMovie ? "Adding..." : "+ Add to Watchlist"}
+                    {addingMovieId === movie.id ? "Adding..." : "+ Add to Watchlist"}
                       </button>
                     </div>
                   </div>
@@ -749,11 +1031,12 @@ export default function Home() {
                 })}
               >
                 <div className="relative">
-                  <img 
-                    src={movie.poster} 
+                  <img
+                    src={movie.poster}
                     alt={movie.title}
                     className="w-full h-48 object-cover"
                   />
+
                   <div className="absolute top-2 right-2 bg-yellow-500 text-black text-xs font-bold px-2 py-1 rounded-full">
                     ⭐ {movie.rating}
                   </div>
@@ -767,10 +1050,10 @@ export default function Home() {
                       e.stopPropagation();
                       addRecommendedMovie(movie);
                     }}
-                    disabled={addingMovie}
+                    disabled={addingMovieId === movie.id}
                     className="w-full mt-2 py-1.5 bg-rose-500/80 hover:bg-rose-500 disabled:bg-rose-500/50 text-white text-xs font-medium rounded-lg transition-all"
                   >
-                    {addingMovie ? "Adding..." : "+ Add to Watchlist"}
+                    {addingMovieId === movie.id ? "Adding..." : "+ Add to Watchlist"}
                   </button>
                 </div>
               </div>
@@ -833,6 +1116,7 @@ export default function Home() {
                         alt={movie.title}
                         className="w-full h-48 object-cover"
                       />
+
                       {typeof movie.vote_average === "number" && (
                         <div className="absolute top-2 right-2 bg-yellow-500 text-black text-xs font-bold px-2 py-1 rounded-full">
                           ⭐ {Math.round(movie.vote_average * 10) / 10}
@@ -852,11 +1136,12 @@ export default function Home() {
                           e.stopPropagation();
                           addRecommendedMovie(movie as any);
                         }}
-                        disabled={addingMovie}
+                        disabled={addingMovieId === movie.id}
 
                         className="w-full mt-2 py-1.5 bg-rose-500/80 hover:bg-rose-500 disabled:bg-rose-500/50 text-white text-xs font-medium rounded-lg transition-all"
                       >
-                        {addingMovie ? "Adding..." : "+ Add to Watchlist"}
+                        {addingMovieId === movie.id ? "Adding..." : "+ Add to Watchlist"}
+
                       </button>
                     </div>
                   </div>
@@ -904,11 +1189,12 @@ export default function Home() {
                 {/* Poster */}
                 <div className="w-28 shrink-0">
                   {item.poster ? (
-                    <img 
-                      src={item.poster} 
+                    <img
+                      src={item.poster}
                       alt={item.title}
                       className="w-full h-full object-cover"
                     />
+
                   ) : (
                     <div className="w-full h-full bg-gray-700 flex items-center justify-center">
                       <span className="text-4xl">🎬</span>
@@ -923,8 +1209,8 @@ export default function Home() {
                       <h3 className={`text-white font-semibold text-sm truncate ${item.watched ? 'line-through text-gray-500' : ''}`}>
                         {item.title}
                       </h3>
-                      {item.rating && (
-                        <p className="text-yellow-400 text-xs">⭐ {item.rating}/10</p>
+                      {typeof item.user_rating === "number" && (
+                        <p className="text-yellow-400 text-xs">⭐ {item.user_rating}/10</p>
                       )}
                     </div>
                     
@@ -987,33 +1273,103 @@ export default function Home() {
                     </p>
                   )}
                   
-                  {/* User Rating Stars - Show for all watchlist items */}
+                  {/* User Rating Stars - Watchlist rating (modal) */}
                   <div className="mt-2">
-                      {ratingItemId === item.id ? (
-                        <div className="flex items-center gap-1 flex-wrap"> 
+                    {ratingItemId === item.id ? (
+                      <div className="fixed inset-0 z-[9999] bg-black/70 backdrop-blur-sm flex items-center justify-center">
+                        <div className="glass rounded-2xl p-6 w-full max-w-md">
 
-                          {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((star) => (
+                          <div className="flex items-start justify-between gap-2 mb-2">
+                            <div>
+                              <p className="text-white text-sm font-semibold">
+                                Rate &quot;{item.title}&quot;
+                              </p>
+                              <p className="text-gray-400 text-xs mt-1">⭐ {tempRating}/10</p>
+                            </div>
                             <button
-                              key={star}
                               onClick={() => {
-                                setUserRating(star);
-                                saveUserRating(item.id, star);
+                                setRatingItemId(null);
                               }}
-                              className="text-lg hover:scale-125 transition-transform"
+                              className="text-gray-300 hover:text-white"
+                              aria-label="Close"
                             >
-                              {star <= (userRating ?? item.user_rating ?? 0) ? '⭐' : '☆'}
+                              ✕
                             </button>
-                          ))}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 mb-2">
+                            <button
+                              onClick={() => setTempRating((prev) => Math.max(0.5, Math.round((prev - 0.5) * 2) / 2))}
+                              className="px-2 py-1 bg-white/10 hover:bg-white/20 text-white text-xs rounded"
+                            >
+                              -
+                            </button>
+
+                            <div className="flex items-center gap-1">
+                              <button
+                                onClick={() => setTempRating((prev) => Math.min(10, Math.round((prev + 0.5) * 2) / 2))}
+                                className="px-2 py-1 bg-white/10 hover:bg-white/20 text-white text-xs rounded"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((star) => {
+                              const active = star <= tempRating;
+                              return (
+                                <button
+                                  key={star}
+                                  onClick={() => setTempRating(star)}
+                                  className="text-lg hover:scale-125 transition-transform"
+                                >
+                                  {active ? '⭐' : '☆'}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="flex gap-2 mt-3">
+                            <button
+                              onClick={() => {
+                                saveUserRating(item.id, tempRating);
+                              }}
+                    disabled={addingMovieId === item.id}
+                    className="flex-1 px-2 py-1 bg-rose-500/80 hover:bg-rose-500 text-white text-xs font-medium rounded-lg transition-all disabled:bg-rose-500/50"
+                  >
+                              Save
+                            </button>
+                            <button
+                              onClick={() => {
+                                setRatingItemId(null);
+                              }}
+                              className="flex-1 px-2 py-1 bg-gray-500/80 hover:bg-gray-500 text-white text-xs font-medium rounded-lg transition-all"
+                            >
+                              Cancel
+                            </button>
+                          </div>
                         </div>
-                      ) : (
-                        <button
-                          onClick={() => { setRatingItemId(item.id); setUserRating(item.user_rating ?? 0); }}
-                          className="text-yellow-400 text-xs hover:text-yellow-300 flex items-center gap-1"
-                        >
-                          {item.user_rating ? `⭐ ${item.user_rating}/10` : '⭐ Rate this movie'}
-                        </button>
-                      )}
-                    </div>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={() => {
+                          setRatingItemId(item.id);
+                          setTempRating(typeof item.user_rating === 'number' ? item.user_rating : 5);
+                        }}
+                        className="text-yellow-400 text-xs hover:text-yellow-300 flex items-center gap-1"
+                      >
+                        {typeof item.user_rating === 'number' ? (
+                          <>
+                            ⭐ Your rating: {item.user_rating}/10
+                            <span className="text-blue-300"> · ✏️ Update rating</span>
+                          </>
+                        ) : (
+                          <>⭐ Rate this movie</>
+                        )}
+                      </button>
+                    )}
+                  </div>
                   
                   {/* Delete Button */}
                   <button
@@ -1059,6 +1415,7 @@ export default function Home() {
                   alt={selectedMovie.title}
                   className="w-full h-80 object-cover"
                 />
+
               ) : (
                 <div className="w-full h-80 bg-gray-800 flex items-center justify-center">
                   <span className="text-6xl">🎬</span>
@@ -1074,7 +1431,7 @@ export default function Home() {
             
             {/* Content */}
             <div className="p-6">
-              <div className="flex items-start justify-between gap-4 mb-4">
+                    <div className="flex items-start justify-between gap-4 mb-4">
                 <h2 className="text-2xl font-bold text-white">{selectedMovie.title}</h2>
                 <span className="bg-yellow-500 text-black text-sm font-bold px-3 py-1 rounded-full">
                   ⭐ {selectedMovie.rating}
@@ -1096,10 +1453,10 @@ export default function Home() {
                     setSelectedMovie(null);
                   }
                 }}
-                disabled={addingMovie}
+                disabled={addingMovieId === selectedMovie.id}
                 className="w-full mt-6 py-3 bg-rose-500 hover:bg-rose-600 disabled:bg-rose-500/50 text-white font-bold rounded-lg"
               >
-                {addingMovie ? "Adding..." : "+ Add to Watchlist"}
+                {addingMovieId === selectedMovie.id ? "Adding..." : "+ Add to Watchlist"}
               </button>
             </div>
           </div>
